@@ -908,7 +908,7 @@ class TaskinlineDump(BaseExporter):
     
 
 def dump_source_code(code: str, language: str) -> str:
-    """Защищает исходники SQL от границ блоков и замены CR при чтении файла."""
+    """Защищает исходники SQL/HTMLCSS от границ блоков и замены CR при чтении файла."""
     if '\r' in code or '```' in code:
         value = json.dumps(code, ensure_ascii=False).replace('`', r'\u0060')
         return f'```json\n{value}\n```'
@@ -997,6 +997,64 @@ class SqlDump(BaseExporter):
         return '\n\n'.join(parts)
 
 
+class HtmlCssDump(BaseExporter):
+    """Экспорт HTML/CSS-шагов с полным чек-листом Stepik."""
+
+    def __init__(self, step_data: Dict[str, Any], position: int) -> None:
+        if not isinstance(step_data.get('block', {}).get('text', ''), str):
+            raise ValueError('Экспорт HTMLCSS: text должен быть строкой.')
+        super().__init__(step_data, position)
+
+    def set_type(self):
+        self.step_type = 'HTMLCSS'
+
+    def export(self) -> str:
+        title = ''
+        heading = self.soup.find()
+        if heading is not None and heading.name == 'h2':
+            name = heading.get_text().strip()
+            if name and len(name.splitlines()) == 1 and not name.startswith('SKIP'):
+                title = ' ' + name
+        return f'{settings.STEP_BEGIN} HTMLCSS{title}\n\n{self.format_output()}\n'
+
+    def format_output(self) -> str:
+        import yaml
+
+        from src.step_htmlcss import ParseSchemaStepHtmlCss, StepHtmlCss
+
+        source = self.block.get('source')
+        if source is None:
+            source = self.block.get('options')
+        if not isinstance(source, dict) or not isinstance(source.get('checklist'), list):
+            raise ValueError('Для экспорта HTMLCSS нужны шаблоны и checklist из source или options.')
+        unknown = set(source) - {'html_template', 'css_template', 'checklist'}
+        if unknown:
+            names = ', '.join(sorted(str(field) for field in unknown))
+            raise ValueError('Экспорт HTMLCSS: неизвестные поля source/options: ' + names)
+        score = self.step_data.get('cost', StepHtmlCss.DEFAULT_SCORE)
+        if type(score) is not int or score < 0:
+            raise ValueError('Экспорт HTMLCSS: cost должен быть целым неотрицательным числом.')
+
+        text = json.dumps(self.html, ensure_ascii=False).replace('`', r'\u0060')
+        parts = ['TEXT\n' + text]
+        for section, field, language in [('HTML', 'html_template', 'html'), ('CSS', 'css_template', 'css')]:
+            code = source.get(field, '')
+            if not isinstance(code, str):
+                raise ValueError(f'Экспорт HTMLCSS: {field} должен быть строкой.')
+            parts.append(section + '\n' + dump_source_code(code, language))
+
+        checklist = yaml.safe_dump(source['checklist'], allow_unicode=True, sort_keys=False).rstrip('\n')
+        language = 'yaml'
+        if '```' in checklist or any(char in checklist for char in '\u0085\u2028\u2029'):
+            # YAML иначе воспринимает буквальные NEL/U+2028/U+2029 как переводы строк.
+            checklist = json.dumps(source['checklist'], ensure_ascii=True).replace('`', r'\u0060')
+            language = 'json'
+        ParseSchemaStepHtmlCss.parse_checklist(checklist)
+        parts.append(f'CHECKLIST\n```{language}\n{checklist}\n```')
+        parts.append(f"CONFIG\nscore: {self.step_data.get('cost', StepHtmlCss.DEFAULT_SCORE)}")
+        return '\n\n'.join(parts)
+
+
 class VideoDump(BaseNotImplementedExporter):
     """Заглушка для VIDEO шагов"""
     pass
@@ -1021,6 +1079,7 @@ def get_exporter(step_data: Dict[str, Any], position: int) -> BaseExporter:
         "fill-blanks": SpaceDump,
         "random-tasks": GennumberDump,
         "sql": SqlDump,
+        "html": HtmlCssDump,
     }
 
     exporter_class = exporters.get(step_type, TextDump)
@@ -1092,8 +1151,8 @@ def dump_lesson(lesson_id: int, filename: str | Path | None = None) -> None:
 
         except Exception as e:
             print(f"Ошибка при обработке шага {step_id}: {e}")
-            # Заглушка при повторном деплое заменила бы SQL-задачу текстом.
-            if step_type == 'sql':
+            # Заглушка при повторном деплое заменила бы SQL/HTMLCSS-задачу текстом.
+            if step_type in ('sql', 'html'):
                 raise
             all_markdown.append(f"## Шаг {i}\n\n[Ошибка экспорта: {e}]\n")
 

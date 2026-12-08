@@ -315,6 +315,17 @@ is_file_disabled: true
 * [Пример добавления пользователя](examples/step_sql.md)
 * [Примеры TEST: группировка и перевод между счетами](examples/step_sql_test.md)
 
+### Тип HTMLCSS - задача на HTML и CSS
+
+Задание содержит условие, начальные шаблоны `HTML` и `CSS`, а также `CHECKLIST`
+с требованиями к решению. Обычные проверки описываются короткими полями
+`exists`, `text`, `css`, `classes`, `attrs`; для полного формата Stepik доступен
+список `tests`.
+
+* [Формат, проверки и настройки](docs/htmlcss.md)
+* [Пример с короткими проверками](examples/step_htmlcss.md)
+* [Пример всех семи видов проверок в полном формате](examples/step_htmlcss_full.md)
+
 ### Тип TASKINLINE - шаг Задача на программирование
 
 * [Задача на программирование](https://stepik.org/lesson/59057/step/1)

@@ -1,4 +1,5 @@
 pyaml-env
+PyYAML
 markdown
 pyparsing
 requests
