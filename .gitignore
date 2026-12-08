@@ -1,5 +1,8 @@
 src/verification/tmp_markdown/
 
+# Служебные файлы macOS
+.DS_Store
+
 # IDE dirs
 .idea/
 
