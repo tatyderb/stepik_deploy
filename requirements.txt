@@ -1,6 +1,9 @@
 pyaml-env
+PyYAML
 markdown
 pyparsing
 requests
 pytest
 click
+beautifulsoup4
+markdownify
