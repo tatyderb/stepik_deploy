@@ -212,7 +212,8 @@ class ParseSchema:
         ]}
         """
         try:
-            return ParseSchema.document().parse_string(line).as_list()[0]
+            # Табуляция в исходниках задач должна дойти до парсера шага без замены.
+            return ParseSchema.document().parse_with_tabs().parse_string(line).as_list()[0]
         except pp.ParseException:
             parse_error(
                 1, line, 'Expect H1 line started with # and space symbol.')

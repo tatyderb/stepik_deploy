@@ -14,6 +14,7 @@
 | `CHECK` | Python-модуль с функцией `check(query, result)`; альтернатива `TEST` |
 | `TEST` | Проверки результатов запросов и состояния базы; альтернатива `CHECK` |
 | `CONFIG` | Необязательные настройки |
+| `TEXT` | Необязательная JSON-строка с исходным HTML условия; используется при экспорте |
 
 `INIT` и `SOLUTION` при отсутствии передаются пустыми строками. Их допустимость
 для конкретной задачи проверяет Stepik. StepKIT не запускает авторское решение
@@ -27,10 +28,25 @@ Stepik передаёт в функцию запрос ученика и рез�
 
 Код можно писать непосредственно под заголовком секции, как в примере,
 либо оборачивать в блок из трёх обратных кавычек (`sql` или `python`).
-Если код содержит отдельную строку `INIT`, `SOLUTION`, `CHECK`, `CONFIG` или
-`TEST`, используйте обёртку. Удаляются только внешние переводы строк.
-Экспорт использует такие блоки; вложенные тройные обратные кавычки в экспортируемом
-коде пока не поддерживаются и вызывают ошибку вместо повреждённого Markdown.
+Если код содержит отдельную строку `INIT`, `SOLUTION`, `CHECK`, `CONFIG`,
+`TEST` или `TEXT`, используйте обёртку. Без обёртки удаляются внешние переводы строк;
+внутри обёртки содержимое сохраняется. Несколько отдельных блоков кода в одной
+секции не допускаются: объедините их в один исходник.
+
+При экспорте исходников с CR/CRLF или тройными обратными кавычками StepKIT
+записывает код в виде JSON-строки внутри блока с языком `json`. Это сохраняет
+содержимое даже при обычном чтении Markdown-файла, которое заменяет CRLF на LF.
+При импорте строка декодируется обратно в исходный код. Такой блок можно
+использовать в `INIT`, `SOLUTION`, `CHECK` и для SQL-запроса внутри `TEST`:
+
+````text
+INIT
+```json
+"SELECT 'пример \u0060\u0060\u0060';\r\n"
+```
+````
+
+Для обычного кода остаётся привычный блок `sql` или `python`.
 
 ## Пример шага SQL в Markdown
 
@@ -58,14 +74,15 @@ VALUES ('Fluttershy');
 
 CHECK
 def check(query, result):
-    if "insert" not in query.lower():
-        return False, "Use INSERT INTO statement to add a new row"
-    count = cursor.execute("select * from users where id=3")
-    if cursor.fetchone() == (3, "Fluttershy"):
+    cursor.execute("SELECT id, name FROM users ORDER BY id")
+    expected = [
+        (1, "Rainbow Dash"),
+        (2, "Twilight Sparkle"),
+        (3, "Fluttershy"),
+    ]
+    if list(cursor.fetchall()) == expected:
         return True
-    if count == 0:
-        return False, "Cannot find a record with id=3"
-    return False, "Inserted record is incorrect"
+    return False, "Добавьте Fluttershy, сохранив существующие записи."
 
 CONFIG
 score: 1
@@ -140,6 +157,16 @@ RESULT
 JSON boolean сравнивается строго; для MySQL BOOL/TINYINT обычно нужны числа 0 и 1.
 Двоичные значения и специальные типы лучше привести в проверочном SQL к тексту
 или числу. Для иной логики используйте ручной `CHECK`.
+Если драйвер возвращает SQL `TIME` как Python `timedelta`, генератор не преобразует
+его в строку автоматически. В проверочном запросе используйте `CAST(value AS CHAR)`
+со строковым эталоном или опишите сравнение в `CHECK`.
+
+Десятичные числа в JSON читаются без промежуточного преобразования во `float`.
+Например, `0.123456789012345678901234567890` сохраняет все цифры при генерации
+проверки и обратном экспорте. Допуск тоже сравнивается точно и не зависит
+от глобальной настройки точности `Decimal` в проверяющем Python-коде.
+Повторные ключи JSON запрещены: два поля `rows`, `ordered` или `tolerance`
+вызывают ошибку вместо незаметной замены первого значения последним.
 
 ### Несколько проверок
 
@@ -192,6 +219,24 @@ allow_multiple_queries: true
 Если код изменён вручную или создан другой версией генератора, сохраняется
 полный `CHECK`. Код при экспорте не исполняется.
 
+Если данные SQL-задачи неполны или некорректны, экспорт урока останавливается
+до записи файла. Существующий файл остаётся без изменений; задача не заменяется
+текстовым сообщением об ошибке.
+
+Условие при экспорте записывается в секцию `TEXT` как JSON-строка исходного HTML:
+
+```text
+TEXT
+"<h2>Название</h2><p>Добавьте &lt;h1&gt; в страницу.</p>"
+```
+
+Это сохраняет разметку и видимые примеры тегов. Внутренние заголовки, слова
+`CONFIG` и `SKIP` не становятся командами разметки StepKIT. При чтении `TEXT`
+HTML передаётся без повторного преобразования из Markdown; заголовок строки
+`## SQL ...` служит только подписью в файле и не добавляется к этому HTML.
+Одновременно указывать `TEXT` и обычное условие перед секциями нельзя.
+Для нового задания по-прежнему удобно писать обычное условие в Markdown.
+
 Генератор проверен локально на формате результатов из документации и SQLite
 с адаптером курсора. Эти тесты не заменяют проверку MySQL и исполнения на Stepik.
 
@@ -226,7 +271,7 @@ allow_multiple_queries: true
       "source": {
         "init_sql": "CREATE TABLE users (\n    id INT PRIMARY KEY AUTO_INCREMENT,\n    name VARCHAR(20)\n);\n\nINSERT INTO users (name)\nVALUES ('Rainbow Dash'), ('Twilight Sparkle');",
         "solve_sql": "INSERT INTO users (name)\nVALUES ('Fluttershy');",
-        "check_code": "def check(query, result):\n    if \"insert\" not in query.lower():\n        return False, \"Use INSERT INTO statement to add a new row\"\n    count = cursor.execute(\"select * from users where id=3\")\n    if cursor.fetchone() == (3, \"Fluttershy\"):\n        return True\n    if count == 0:\n        return False, \"Cannot find a record with id=3\"\n    return False, \"Inserted record is incorrect\"",
+        "check_code": "def check(query, result):\n    cursor.execute(\"SELECT id, name FROM users ORDER BY id\")\n    expected = [\n        (1, \"Rainbow Dash\"),\n        (2, \"Twilight Sparkle\"),\n        (3, \"Fluttershy\"),\n    ]\n    if list(cursor.fetchall()) == expected:\n        return True\n    return False, \"Добавьте Fluttershy, сохранив существующие записи.\"",
         "is_run_user_code_allowed": true,
         "is_multiple_statements_allowed": false
       }
@@ -252,8 +297,3 @@ allow_multiple_queries: true
 сверены с публичным компонентом `stepic/components/step-editor/quiz-editor/sql`
 в [коде редактора Stepik](https://cdn.stepik.net/static/frontend-build/stepic.js).
 Это не заменяет проверку создания и исполнения задачи на сервере.
-
-В примере сохранён исходный авторский CHECK: он проверяет наличие `insert`
-в тексте ответа и запись с ID 3. Он не проверяет сохранность остальных записей
-и не является полноценным анализатором SQL. Дополнительные требования нужно
-явно проверять в авторской функции.

@@ -907,31 +907,89 @@ class TaskinlineDump(BaseExporter):
         return "\n".join(result_parts) + "\n"
     
 
+def dump_source_code(code: str, language: str) -> str:
+    """Защищает исходники SQL от границ блоков и замены CR при чтении файла."""
+    if '\r' in code or '```' in code:
+        value = json.dumps(code, ensure_ascii=False).replace('`', r'\u0060')
+        return f'```json\n{value}\n```'
+    return f'```{language}\n{code}\n```'
+
+
 class SqlDump(BaseExporter):
     """Обработка SQL шагов"""
 
+    def __init__(self, step_data: Dict[str, Any], position: int) -> None:
+        if not isinstance(step_data.get('block', {}).get('text', ''), str):
+            raise ValueError('Экспорт SQL: text должен быть строкой.')
+        super().__init__(step_data, position)
+
     def export(self) -> str:
-        content = self.format_output()
         title = ''
-        if content.startswith('## '):
-            heading, _, content = content.partition('\n')
-            title = ' ' + heading[3:].strip()
-        content = content.lstrip('\n')
-        return f'{settings.STEP_BEGIN} SQL{title}\n\n{content}\n'
+        heading = self.soup.find()
+        if heading is not None and heading.name == 'h2':
+            name = heading.get_text().strip()
+            # SKIP после типа шага — служебное слово, а не часть названия.
+            if name and len(name.splitlines()) == 1 and not name.startswith('SKIP'):
+                title = ' ' + name
+        return f'{settings.STEP_BEGIN} SQL{title}\n\n{self.format_output()}\n'
+
+    @staticmethod
+    def dump_tests(tests: list[dict]) -> str:
+        """Восстанавливает секцию TEST из данных сгенерированной проверки."""
+        from src.sql_checker import dump_sql_json
+
+        parts = ['TEST']
+        for test in tests:
+            query = test['sql']
+            if query is None:
+                query = 'RESULT'
+                if test['result_index'] is not None:
+                    query += ' ' + str(test['result_index'])
+            else:
+                # Обёртка защищает названия секций и разделители внутри SQL.
+                query = dump_source_code(query, 'sql')
+            expected = dump_sql_json(test['expected']).replace('`', r'\u0060')
+            parts.extend([query, '----', expected, '===='])
+        return '\n'.join(parts)
 
     def format_output(self) -> str:
         from src.step_sql import StepSql
+        from src.sql_checker import extract_sql_tests
 
         source = self.block.get('source')
-        if not isinstance(source, dict) or not source.get('check_code'):
+        if not isinstance(source, dict) or 'check_code' not in source:
             raise ValueError('Для экспорта нужен step-source с check_code (авторский доступ).')
-        parts = [self.html_to_markdown(self.soup).strip()]
-        for section, field, language in [('INIT', 'init_sql', 'sql'), ('SOLUTION', 'solve_sql', 'sql'),('CHECK', 'check_code', 'python')]:
-            code = source.get(field, '').strip('\r\n')
-
-            if '```' in code:
-                raise ValueError(f'Экспорт {section} с вложенными ``` не поддерживается.')
-            parts.append(f'{section}\n```{language}\n{code}\n```')
+        fields = {'init_sql', 'solve_sql', 'check_code'}
+        fields.update(field for field, default in StepSql.SOURCE_FLAGS.values())
+        unknown = set(source) - fields
+        if unknown:
+            names = ', '.join(sorted(str(field) for field in unknown))
+            raise ValueError('Экспорт SQL: неизвестные поля source: ' + names)
+        for field in ('init_sql', 'solve_sql', 'check_code'):
+            if not isinstance(source.get(field, ''), str):
+                raise ValueError(f'Экспорт SQL: {field} должен быть строкой.')
+        if not source['check_code'].strip():
+            raise ValueError('Для экспорта нужен step-source с check_code (авторский доступ).')
+        for field, default in StepSql.SOURCE_FLAGS.values():
+            if type(source.get(field, default)) is not bool:
+                raise ValueError(f'Экспорт SQL: {field} должен быть булевым значением.')
+        score = self.step_data.get('cost', StepSql.DEFAULT_SCORE)
+        if type(score) is not int or score < 0:
+            raise ValueError('Экспорт SQL: cost должен быть целым неотрицательным числом.')
+        # JSON-строка сохраняет HTML условия без повторного разбора как Markdown.
+        # Обратные кавычки кодируем, чтобы они не открыли блок кода внутри JSON.
+        text = json.dumps(self.html, ensure_ascii=False).replace('`', r'\u0060')
+        parts = ['TEXT\n' + text]
+        tests = extract_sql_tests(source['check_code'])
+        sections = [('INIT', 'init_sql', 'sql'), ('SOLUTION', 'solve_sql', 'sql')]
+        if not tests:
+            # Изменённый или авторский модуль остаётся CHECK без подмены его логики.
+            sections.append(('CHECK', 'check_code', 'python'))
+        for section, field, language in sections:
+            code = source.get(field, '')
+            parts.append(section + '\n' + dump_source_code(code, language))
+        if tests:
+            parts.append(self.dump_tests(tests))
         config = [f"score: {self.step_data.get('cost', StepSql.DEFAULT_SCORE)}"]
         for option, (field, default) in StepSql.SOURCE_FLAGS.items():
             config.append(f'{option}: {str(source.get(field, default)).lower()}')
@@ -1021,9 +1079,11 @@ def dump_lesson(lesson_id: int, filename: str | Path | None = None) -> None:
     all_markdown: List[str] = generate_lesson_header(lesson_title, lesson_id)
 
     for i, step_id in enumerate(step_ids, 1):
+        step_type = None
         try:
             print(f"Обработка шага {i}/{len(step_ids)} (ID: {step_id})...")
             step_data: Dict[str, Any] = session.fetch_object("step-source", step_id)
+            step_type = step_data.get('block', {}).get('name')
             # print("\n-----\n", repr(json.dumps(step_data, ensure_ascii=False, indent=2)), '\n----\n')
             exporter = get_exporter(step_data, i)
             step_markdown: str = exporter.export()
@@ -1032,6 +1092,9 @@ def dump_lesson(lesson_id: int, filename: str | Path | None = None) -> None:
 
         except Exception as e:
             print(f"Ошибка при обработке шага {step_id}: {e}")
+            # Заглушка при повторном деплое заменила бы SQL-задачу текстом.
+            if step_type == 'sql':
+                raise
             all_markdown.append(f"## Шаг {i}\n\n[Ошибка экспорта: {e}]\n")
 
     if not filename:

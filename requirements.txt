@@ -4,3 +4,5 @@ pyparsing
 requests
 pytest
 click
+beautifulsoup4
+markdownify

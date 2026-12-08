@@ -1,7 +1,7 @@
 """Проверки сгенерированного модуля """
 
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 import json
 import sqlite3
 from pathlib import Path
@@ -11,7 +11,7 @@ import pytest
 from src.step_sql import StepSql
 from src.lesson import Lesson
 from src.export.dump import get_exporter
-from src.sql_checker import extract_sql_tests
+from src.sql_checker import dump_sql_json, extract_sql_tests, generate_sql_check, load_sql_json
 
 
 class SqliteCursor:
@@ -63,6 +63,34 @@ def submit(cursor, query):
     return {'rows': cursor.fetchall(),
             'columns': [col[0] for col in cursor.description] if cursor.description else [],
             'affected_rows': affected}
+
+
+@pytest.mark.parametrize('query, valid', [
+    ("INSERT INTO users (name) VALUES ('Fluttershy');", True),
+    ("REPLACE INTO users (id, name) VALUES (1, 'insert'), (3, 'Fluttershy');", False),
+    ("INSERT INTO users (name) VALUES ('Fluttershy'); DELETE FROM users WHERE id = 1;", False),
+])
+def test_manual_example_preserves_existing_users(query, valid):
+    """Исполняет CHECK из примера: новый пользователь не оправдывает порчу старых."""
+    example = Path(__file__).resolve().parents[1] / 'examples' / 'step_sql.md'
+    lesson = Lesson(lesson_id=123)
+    lesson.parse_markdown(example.read_text(encoding='utf8'))
+    step = lesson.steps[0]
+    connection = sqlite3.connect(':memory:')
+    try:
+        # Меняем только синтаксис автоинкремента для локальной SQLite.
+        init_sql = step.init_sql.replace('INT PRIMARY KEY AUTO_INCREMENT',
+                                         'INTEGER PRIMARY KEY AUTOINCREMENT')
+        connection.executescript(init_sql)
+        connection.executescript(query)
+        namespace = {'cursor': connection.cursor()}
+        exec(step.check_code, namespace)
+        verdict = namespace['check'](query, {})
+        assert (verdict is True) is valid
+        if not valid:
+            assert verdict == (False, 'Добавьте Fluttershy, сохранив существующие записи.')
+    finally:
+        connection.close()
 
 
 def test_join_group_by_and_columns(database):
@@ -137,6 +165,112 @@ def test_comparison_rules(actual, expected, valid):
     """Проверяет порядок, дубликаты, NULL, точность чисел и даты."""
     check, _ = make_checker([('RESULT', expected)])
     assert (check('', {'rows': actual}) is True) is valid
+
+
+@pytest.mark.parametrize('number, wrong', [
+    ('0.123456789012345678901234567890', '0.12345678901234568'),
+    ('123456789012345678901234567890.000000000000000000000000000001',
+     '123456789012345678901234567890'),
+    ('1e-400', '0'),
+    ('-0e0', '1'),
+])
+def test_exact_decimal_expected_values(number, wrong):
+    """Точная JSON-дробь принимается, а её округлённая замена — нет."""
+    step = StepSql()
+    step.parse('TEST\nRESULT\n----\n[[' + number + ']]\n====')
+    namespace = {}
+    exec(step.check_code, namespace)
+    check = namespace['check']
+    expected = step.tests[0]['expected']['rows'][0][0]
+    assert isinstance(expected, Decimal)
+    assert expected == Decimal(number)
+    assert check('', {'rows': [[Decimal(number)]]}) is True
+    assert check('', {'rows': [[Decimal(wrong)]]})[0] is False
+    assert extract_sql_tests(step.check_code) == step.tests
+
+
+@pytest.mark.parametrize('precision', [6, 28, 80])
+def test_tolerance_is_exact_and_independent_of_decimal_context(precision):
+    """Граница допуска не округляется и не зависит от настроек Decimal."""
+    check, _ = make_checker([('RESULT', {'rows': [[0]], 'tolerance': 0.1})])
+    with localcontext() as context:
+        context.prec = precision
+        assert check('', {'rows': [[Decimal('0.1')]]}) is True
+        assert check('', {'rows': [[Decimal('0.09999999999999999999999999999')]]}) is True
+        assert check('', {'rows': [[Decimal('0.10000000000000000000000000001')]]})[0] is False
+        assert context.prec == precision
+
+
+def test_large_integer_tolerance():
+    """Большой целый допуск проверяется без преобразования во float."""
+    tolerance = 10 ** 400
+    check, _ = make_checker([('RESULT', {'rows': [[0]], 'tolerance': tolerance})])
+    assert check('', {'rows': [[tolerance]]}) is True
+    assert check('', {'rows': [[tolerance + 1]]})[0] is False
+
+
+@pytest.mark.parametrize('number', [
+    '1e1000000000000000000000000000',
+    '1e-1000000000000000000000000000',
+])
+def test_decimal_exponent_out_of_range(number, capsys):
+    """Недопустимый порядок числа даёт ошибку задания, а не traceback Decimal."""
+    with pytest.raises(SystemExit) as exc:
+        StepSql().parse('TEST\nRESULT\n----\n[[' + number + ']]\n====')
+    assert exc.value.code == 1
+    assert 'Порядок десятичного числа JSON' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('expected,actual', [
+    (0, False),
+    (1, True),
+    (1, 1.0),
+    (1, Decimal('1')),
+    (1, '1'),
+    (1, None),
+])
+def test_affected_rows_requires_integer_result(expected, actual):
+    """Неверный тип счётчика не равен целому числу затронутых строк."""
+    check, _ = make_checker([('RESULT', {'affected_rows': expected})])
+    assert check('', {'affected_rows': expected}) is True
+    assert check('', {'affected_rows': actual}) == (
+        False, 'Проверка 1: не совпадает число затронутых строк.')
+
+
+@pytest.mark.parametrize('expected', [
+    '{"rows": [[1]], "rows": [[2]]}',
+    '{"rows": [], "ordered": true, "ordered": false}',
+    '{"rows": [], "tolerance": 0, "tolerance": 1}',
+])
+def test_duplicate_json_keys_are_rejected(expected, capsys):
+    """Повторное поле не должно незаметно менять ожидаемый результат."""
+    with pytest.raises(SystemExit):
+        StepSql().parse('TEST\nRESULT\n----\n' + expected + '\n====')
+    assert 'Повторный ключ JSON' in capsys.readouterr().err
+
+
+def test_exact_json_round_trip_and_safe_extraction():
+    """Числа, строки и служебные символы проходят JSON без потери точности."""
+    expected = {'rows': [[Decimal('1.2300'), Decimal('-0'), Decimal('1E-400'),
+                          'Кавычки " и слеш \\ и\nперенос', None, True]]}
+    restored = load_sql_json(dump_sql_json(expected))
+    assert restored == expected
+    assert all(isinstance(value, Decimal) for value in restored['rows'][0][:3])
+    tests = [{'sql': None, 'result_index': None, 'expected': expected}]
+    code = generate_sql_check(tests)
+    assert extract_sql_tests(code) == tests
+    literal = repr(dump_sql_json(tests))
+    changed = code.replace(literal, 'exec("raise RuntimeError(\'Не выполнять\')")', 1)
+    assert extract_sql_tests(changed) is None
+
+
+def test_generator_normalizes_float_notation():
+    """Публичный генератор одинаково записывает exponent у float и Decimal."""
+    tests = [{'sql': None, 'result_index': None, 'expected': {'rows': [[1e30]]}}]
+    code = generate_sql_check(tests)
+    restored = extract_sql_tests(code)
+    assert restored[0]['expected']['rows'] == [[Decimal('1e30')]]
+    assert generate_sql_check(restored) == code
 
 
 def test_query_error_is_not_accepted(database):

@@ -1,6 +1,7 @@
 """Тесты разбора SQL-шагов, формирования JSON и обработки ошибок."""
 
 from pathlib import Path
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -96,6 +97,9 @@ def test_default_body_is_not_modified():
     ('INIT\nSELECT 1;', 'CHECK'),
     ('CHECK\n', 'CHECK'),
     ('CHECK\ndef check(:', 'Python'),
+    ('CHECK\nreturn True\ndef check(query, result):\n    return True', 'Python'),
+    ('CHECK\ndef check(query, result):\n    await value()', 'Python'),
+    ('CHECK\ndef check(query, result):\n    break', 'Python'),
     ('CHECK\ndef other():\n    pass', 'check'),
     ('CHECK\ndef check(q, r):\n    pass\nCHECK\n', 'повторно'),
     ('CHECK\ndef check(q, r):\n    pass\nTEST\nSELECT 1;', 'TEST'),
@@ -117,3 +121,60 @@ def test_invalid_config(config, capsys):
         StepSql().parse('CHECK\ndef check(q, r):\n    return True\nCONFIG\n' + config)
     assert exc.value.code == 1
     assert 'CONFIG' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('section,field', [
+    ('INIT', 'init_sql'), ('SOLUTION', 'solve_sql'), ('CHECK', 'check_code'),
+])
+def test_json_code_preserves_source(section, field, tmp_path):
+    """Защищённая строка сохраняет исходник после записи и обычного чтения файла."""
+    code = '\n\r\nvalue = "```"\r\ndef check(query, result):\r\n\treturn True\r\n\n'
+    if section != 'CHECK':
+        code = '\n\r\nSELECT \'```\';\r\n\n'
+    encoded = json.dumps(code, ensure_ascii=False).replace('`', r'\u0060')
+    text = '# SQL\nlesson: 0\n## SQL Пример\n' + section + '\n```json\n' + encoded + '\n```\n'
+    if section != 'CHECK':
+        text += 'CHECK\ndef check(query, result):\n    return True'
+    filename = tmp_path / 'sql.md'
+    filename.write_text(text, encoding='utf-8')
+    lesson = Lesson(lesson_id=123)
+    lesson.parse_markdown(filename.read_text(encoding='utf-8'))
+    assert lesson.steps[0].to_dict()['stepSource']['block']['source'][field] == code
+
+
+def test_json_test_query_preserves_source():
+    """JSON-обёртка запроса TEST не теряет переводы строк и обратные кавычки."""
+    query = '\nSELECT \'```\';\r\n'
+    encoded = json.dumps(query).replace('`', r'\u0060')
+    lesson = Lesson(lesson_id=123)
+    lesson.parse_markdown('# SQL\nlesson: 0\n## SQL Пример\nTEST\n```json\n' +
+                          encoded + '\n```\n----\n[]\n====')
+    assert lesson.steps[0].tests[0]['sql'] == query
+
+
+def test_fenced_check_preserves_boundary_newlines():
+    """Обычная обёртка удаляет только свой служебный перевод строки."""
+    code = '\n\ndef check(query, result):\n    return True\n\n'
+    step = StepSql()
+    step.parse('CHECK\n```python\n' + code + '\n```')
+    assert step.check_code == code
+
+
+@pytest.mark.parametrize('value', ['null', '123', '{}', '[]', 'не JSON'])
+def test_invalid_json_code(value, capsys):
+    """Блок json для исходника должен содержать строку, а не произвольные данные."""
+    with pytest.raises(SystemExit):
+        StepSql().parse('INIT\n```json\n' + value + '\n```\nCHECK\n'
+                        'def check(query, result):\n    return True')
+    assert 'JSON-строку' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('section', ['INIT', 'SOLUTION'])
+def test_multiple_code_blocks_rejected(section, capsys):
+    """Две обёртки одной секции не превращаются в SQL с лишними кавычками."""
+    lesson = Lesson(lesson_id=123)
+    with pytest.raises(SystemExit):
+        lesson.parse_markdown('# SQL\nlesson: 0\n## SQL Пример\n' + section +
+                              '\n```sql\nSELECT 1;\n```\n```sql\nSELECT 2;\n```\n'
+                              'CHECK\ndef check(query, result):\n    return True')
+    assert 'один блок кода' in capsys.readouterr().err

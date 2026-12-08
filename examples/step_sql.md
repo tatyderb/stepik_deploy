@@ -21,14 +21,15 @@ VALUES ('Fluttershy');
 
 CHECK
 def check(query, result):
-    if "insert" not in query.lower():
-        return False, "Use INSERT INTO statement to add a new row"
-    count = cursor.execute("select * from users where id=3")
-    if cursor.fetchone() == (3, "Fluttershy"):
+    cursor.execute("SELECT id, name FROM users ORDER BY id")
+    expected = [
+        (1, "Rainbow Dash"),
+        (2, "Twilight Sparkle"),
+        (3, "Fluttershy"),
+    ]
+    if list(cursor.fetchall()) == expected:
         return True
-    if count == 0:
-        return False, "Cannot find a record with id=3"
-    return False, "Inserted record is incorrect"
+    return False, "Добавьте Fluttershy, сохранив существующие записи."
 
 CONFIG
 score: 1

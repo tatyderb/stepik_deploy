@@ -2,14 +2,14 @@
 
 import ast
 import json
-import math
 from copy import deepcopy
+from decimal import Decimal
 
 import pyparsing as pp
 
 from src.markdown_parsing import ParseSchema, parse_error
 from src.step import Step
-from src.sql_checker import generate_sql_check
+from src.sql_checker import generate_sql_check, load_sql_json
 from src.utils import markdown_to_html
 
 
@@ -48,11 +48,13 @@ class StepSql(Step):
         self.solve_sql = ''
         self.check_code = ''
         self.tests = []
+        self.html_text = None
 
     def parse(self, text: str):
-        """Разбирает условие, SQL-код, проверяющий модулб и настройки шага"""
+        """Разбирает условие, SQL-код, проверяющий модуль и настройки шага"""
         res = ParseSchemaStepSql.parse_step_sql(text)
         self.text = self.h2() + res['text']
+        self.html_text = res.get('html_text')
         self.init_sql = res.get('init', '')
         self.solve_sql = res.get('solution', '')
         self.tests = res.get('tests', [])
@@ -62,7 +64,10 @@ class StepSql(Step):
     def to_dict(self) -> dict:
         """Формирует тело запроса к Stepik из копии шаблона"""
         d = deepcopy(self.DEFAULT_BODY)
-        d['stepSource']['block']['text'] = markdown_to_html(self.text)
+        if self.html_text is None:
+            d['stepSource']['block']['text'] = markdown_to_html(self.text)
+        else:
+            d['stepSource']['block']['text'] = self.html_text
         source = d['stepSource']['block']['source']
         source['init_sql'] = self.init_sql
         source['solve_sql'] = self.solve_sql
@@ -74,7 +79,7 @@ class StepSql(Step):
 
 
 class ParseSchemaStepSql(ParseSchema):
-    SECTION_NAMES = ('INIT', 'SOLUTION', 'CHECK', 'CONFIG', 'TEST')
+    SECTION_NAMES = ('INIT', 'SOLUTION', 'CHECK', 'CONFIG', 'TEST', 'TEXT')
 
     @classmethod
     def step_sql(cls) -> pp.ParserElement:
@@ -85,7 +90,7 @@ class ParseSchemaStepSql(ParseSchema):
         """
         names = '|'.join(cls.SECTION_NAMES)
         title = pp.Regex(r'(?m)^(?:' + names + r')[ \t]*(?:\r?\n|$)')
-        title.set_parse_action(lambda t: t[0].strip().lower())
+        title.set_parse_action(lambda t: 'html_text' if t[0].strip() == 'TEXT' else t[0].strip().lower())
         boundary = title | pp.StringEnd()
         content = pp.SkipTo(boundary, ignore=cls.quoted)
         statement = content.copy()('text')
@@ -95,11 +100,41 @@ class ParseSchemaStepSql(ParseSchema):
 
     @staticmethod
     def unwrap_code(text: str) -> str:
-        """Снимает внешние тройные кавычки markdown, сохраняя отступы кода"""
+        """Снимает единственную обёртку, сохраняя содержимое внутри неё."""
         lines = text.splitlines(keepends=True)
-        if lines and lines[0].startswith('```') and lines[-1].strip() == '```':
-            return ''.join(lines[1:-1]).strip('\r\n')
-        return text
+        # Пустые строки вокруг обёртки могут содержать пробелы или табуляцию.
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if not lines or not lines[0].lstrip(' \t').startswith('```'):
+            return text
+        if len(lines) < 2 or lines[-1].strip() != '```':
+            raise ValueError('SQL: незакрытый блок кода ```.')
+        code = ''.join(lines[1:-1])
+        if '```' in code or lines[0].lstrip(' \t').startswith('````'):
+            raise ValueError('SQL: в секции допускается только один блок кода; для обратных кавычек используйте JSON-строку.')
+        # Убираем только перенос, отделяющий исходник от закрывающей обёртки.
+        if code.endswith('\r\n'):
+            return code[:-2]
+        if code.endswith('\n'):
+            return code[:-1]
+        return code
+
+    @classmethod
+    def parse_code(cls, text: str) -> str:
+        """Читает код напрямую или из JSON-строки в обёртке ```json."""
+        opening = next((line.strip() for line in text.splitlines() if line.strip()), '')
+        code = cls.unwrap_code(text)
+        if opening != '```json':
+            return code
+        try:
+            value = json.loads(code)
+        except ValueError as exc:
+            raise ValueError('SQL: блок ```json должен содержать JSON-строку с исходным кодом.') from exc
+        if not isinstance(value, str):
+            raise ValueError('SQL: блок ```json должен содержать JSON-строку с исходным кодом.')
+        return value
 
     @staticmethod
     def validate_check(code: str):
@@ -108,6 +143,9 @@ class ParseSchemaStepSql(ParseSchema):
             raise ValueError('SQL: необходима непустая секция CHECK с def check(query, result).')
         try:
             tree = ast.parse(code)
+            # AST ещё допускает return вне функции и await вне async def.
+            # Компиляция проверяет эти случаи, но не выполняет код автора.
+            compile(tree, '<SQL CHECK>', 'exec')
         except SyntaxError as exc:
             raise ValueError(f'Ошибка Python в строке {exc.lineno}: {exc.msg}') from exc
         if not any(isinstance(node, ast.FunctionDef) and node.name == 'check'
@@ -139,7 +177,8 @@ class ParseSchemaStepSql(ParseSchema):
         if 'ordered' in expected and type(expected['ordered']) is not bool:
             raise ValueError('SQL TEST: ordered должен быть true или false')
         tolerance = expected.get('tolerance', 0)
-        if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance < 0:
+        if (type(tolerance) not in (int, float, Decimal)
+                or not Decimal(str(tolerance)).is_finite() or tolerance < 0):
             raise ValueError('SQL TEST: tolerance должен быть конечным числом >= 0')
         if 'affected_rows' in expected:
             count = expected['affected_rows']
@@ -158,9 +197,9 @@ class ParseSchemaStepSql(ParseSchema):
                 raise ValueError('SQL TEST: число ячеек должно совпадать во всех строках и с columns')
             for row in rows:
                 for value in row:
-                    if value is not None and type(value) not in (str, int, float, bool):
+                    if value is not None and type(value) not in (str, int, float, Decimal, bool):
                         raise ValueError('SQL TEST: ячейки должны содержать простые JSON-значения')
-                    if isinstance(value, float) and not math.isfinite(value):
+                    if isinstance(value, (float, Decimal)) and not Decimal(str(value)).is_finite():
                         raise ValueError('SQL TEST: нечисловые и бесконечные значения не поддерживаются')
         return expected
 
@@ -173,14 +212,14 @@ class ParseSchemaStepSql(ParseSchema):
         except pp.ParseException as exc:
             raise ValueError('SQL TEST: каждый тест должен содержать ---- и завершаться ====') from exc
         for test in parsed:
-            query = cls.unwrap_code(test['query'].strip('\r\n')).strip()
-            if not query:
+            query = cls.parse_code(test['query'].strip())
+            if not query.strip():
                 raise ValueError('SQL TEST: укажите SQL-запрос или RESULT')
             target = pp.Keyword('RESULT') + pp.Optional(pp.Word(pp.nums)('index'))
             index = None
-            if query.startswith('RESULT'):
+            if query.lstrip().startswith('RESULT'):
                 try:
-                    res = target.parse_string(query, parse_all=True)
+                    res = target.parse_string(query.strip(), parse_all=True)
                 except pp.ParseException as exc:
                     raise ValueError('SQL TEST: используйте RESULT или RESULT N, где N начинается с 1') from exc
                 index = int(res['index']) if 'index' in res else None
@@ -188,9 +227,9 @@ class ParseSchemaStepSql(ParseSchema):
                     raise ValueError('SQL TEST: номер результата начинается с 1')
                 query = None
             try:
-                expected = json.loads(cls.unwrap_code(test['expected'].strip('\r\n')))
+                expected = load_sql_json(cls.unwrap_code(test['expected'].strip('\r\n')))
             except (ValueError, TypeError) as exc:
-                raise ValueError('SQL TEST: ожидаемый результат должен быть корректным JSON') from exc
+                raise ValueError(f'SQL TEST: ожидаемый результат должен быть корректным JSON: {exc}') from exc
             tests.append({'sql': query, 'result_index': index,
                           'expected': cls.validate_expected(expected)})
         return tests
@@ -233,14 +272,24 @@ class ParseSchemaStepSql(ParseSchema):
             for section in res['sections']:
                 name = section['name']
                 if name in result:
-                    raise ValueError(f'SQL: секция {name.upper()} указана повторно')
+                    title = 'TEXT' if name == 'html_text' else name.upper()
+                    raise ValueError(f'SQL: секция {title} указана повторно')
                 result[name] = section['body'].strip('\r\n')
             for value in result.values():
                 if value.count('```') % 2:
                     raise ValueError('SQL: незакрытый блок кода ```.')
             for name in ('init', 'solution', 'check'):
                 if name in result:
-                    result[name] = cls.unwrap_code(result[name])
+                    result[name] = cls.parse_code(result[name])
+            if 'html_text' in result:
+                if result['text'].strip():
+                    raise ValueError('SQL: используйте обычное условие или TEXT, но не оба сразу.')
+                try:
+                    result['html_text'] = json.loads(cls.unwrap_code(result['html_text']))
+                except ValueError as exc:
+                    raise ValueError('SQL TEXT: ожидается JSON-строка с исходным HTML условия.') from exc
+                if not isinstance(result['html_text'], str):
+                    raise ValueError('SQL TEXT: ожидается JSON-строка с исходным HTML условия.')
             if 'test' in result and 'check' in result:
                 raise ValueError('SQL: укажите только одну секцию: CHECK или TEST')
             if 'test' in result:
