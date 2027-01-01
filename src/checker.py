@@ -24,7 +24,7 @@ def cmp_int_seq(reply, clue):
             return False, f'Output  : {reply_x}\nExpected: {clue_x}\n'
     return True
 
-# EPS - понятно чё это
+# EPS - точность, с которой сравниваются числа
 EPS: float = 0.001
 def cmp_double_seq(reply, clue):
     """Сравнение последовательности нецелых чисел с точностью EPS, по умолчанию 0.001.
